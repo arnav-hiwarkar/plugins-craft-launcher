@@ -1,23 +1,17 @@
 //! The Plugins page: the shared plugin manager over every installed Craft app. One suite store,
 //! installed once and turned on per app. Desktop only: the web build has no plugin store.
 
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
-
 use craft_ext_manager::ui::{self, Theme};
-use craft_ext_manager::{
-    Action, AppInfo, Backend, Card, CatalogueError, Effect, Job, JobResult, Model, Outcome, Plugin, Scope, Source, TextKind, Word,
-};
+use craft_ext_manager::{Action, App, AppInfo, Backend, CatalogueError, Effect, Listing, Model, Plugin, Runner, Scope, Source, TextKind, Word};
 
-use crate::i18n::fmt;
+use crate::i18n::{fmt, t};
 use crate::model::AppEntry;
 use crate::theme::Tokens;
 
-type SharedBackend = Arc<Mutex<Box<dyn Backend + Send>>>;
-
 /// The suite store for these apps, or an empty one when the suite folder can't be found.
-pub(crate) fn plugins_backend(apps: &[AppInfo]) -> Box<dyn Backend + Send> {
-    match craft_ext_manager::StoreBackend::open_default(apps.iter().map(|a| a.id.clone()).collect()) {
+fn plugins_backend(apps: &[AppInfo]) -> Box<dyn Backend + Send> {
+    let apps = apps.iter().map(|a| App::new(&a.id, &a.name, &a.version)).collect();
+    match craft_ext_manager::StoreBackend::open_default(apps) {
         Ok(store) => Box::new(store),
         Err(e) => {
             log::warn!("plugin store: {e}");
@@ -36,7 +30,7 @@ impl Backend for NoStore {
         Vec::new()
     }
 
-    fn catalogue(&mut self) -> Result<Vec<Card>, CatalogueError> {
+    fn catalogue(&mut self) -> Result<Listing, CatalogueError> {
         Err(CatalogueError::Failed(self.reason.clone()))
     }
 
@@ -95,110 +89,74 @@ fn theme(t: &Tokens) -> Theme {
     }
 }
 
-pub(crate) struct PluginsTab {
-    backend: SharedBackend,
-    model: Option<Model>,
+/// The manager over one set of installed apps and the thread running its jobs, or why that thread did not start.
+struct Open {
     apps: Vec<AppInfo>,
-    generation: u64,
-    jobs: Sender<(u64, Outcome)>,
-    done: Receiver<(u64, Outcome)>,
+    manager: Result<(Model, Runner), String>,
+}
+
+impl Open {
+    fn new(apps: Vec<AppInfo>, ctx: egui::Context) -> Open {
+        let manager = Runner::start(plugins_backend(&apps), move || ctx.request_repaint())
+            .map(|runner| {
+                let mut model = Model::new(Scope::Suite { apps: apps.clone() });
+                runner.run(model.apply(Action::Refresh));
+                (model, runner)
+            })
+            .map_err(|e| fmt(tl!("The plugin job could not start: {reason}"), &[("reason", &e)]));
+        Open { apps, manager }
+    }
+}
+
+pub(crate) struct PluginsTab {
+    open: Option<Open>,
 }
 
 impl PluginsTab {
     pub(crate) fn new() -> PluginsTab {
-        let (jobs, done) = channel();
-        PluginsTab {
-            backend: Arc::new(Mutex::new(Box::new(NoStore { reason: String::new() }))),
-            model: None,
-            apps: Vec::new(),
-            generation: 0,
-            jobs,
-            done,
-        }
+        PluginsTab { open: None }
     }
 
-    /// Draws the page for the apps that are installed now.
+    /// Draws the page for the apps that are installed now, and returns the message the launcher should toast, if any.
     pub(crate) fn ui(&mut self, ui: &mut egui::Ui, apps: Vec<AppInfo>, host: &mut dyn crate::Host) -> Option<String> {
         let ctx = ui.ctx().clone();
-        let mut effects = Vec::new();
-        if self.model.is_none() || self.apps != apps {
-            self.generation += 1;
-            self.backend = Arc::new(Mutex::new(plugins_backend(&apps)));
-            let mut model = Model::new(Scope::Suite { apps: apps.clone() });
-            effects.extend(model.apply(Action::Refresh));
-            self.model = Some(model);
-            self.apps = apps;
+        if self.open.as_ref().is_some_and(|open| open.apps != apps) {
+            self.open = None;
         }
-        let model = self.model.as_mut()?;
-        while let Ok((generation, outcome)) = self.done.try_recv() {
-            if generation == self.generation {
-                effects.extend(model.apply(Action::Finished(outcome)));
+        let open = self.open.get_or_insert_with(|| Open::new(apps, ctx.clone()));
+        let tokens = Tokens::get(&ctx);
+        let (model, runner) = match &mut open.manager {
+            Ok(manager) => manager,
+            Err(reason) => {
+                ui.colored_label(tokens.bad, reason.as_str());
+                return None;
             }
-        }
+        };
         let words = |word: Word| word.english().to_string();
-        effects.extend(ui::show(model, ui, &theme(&Tokens::get(&ctx)), &words));
-        let notice = self.carry_out(effects, &ctx, host);
-        if self.model.as_ref().is_some_and(Model::busy) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        let mut effects = runner.advance(model);
+        effects.extend(ui::show(model, ui, &theme(&tokens), &words));
+        if effects.contains(&Effect::PickFile)
+            && let Some(path) = host.pick_file("craftplugin")
+        {
+            effects.extend(model.apply(Action::InstallFile(path)));
         }
-        notice
-    }
-
-    /// Starts the jobs and returns the message the launcher should toast, if any.
-    fn carry_out(&mut self, effects: Vec<Effect>, ctx: &egui::Context, host: &mut dyn crate::Host) -> Option<String> {
-        let mut effects = effects;
-        if effects.iter().any(|e| matches!(e, Effect::PickFile)) {
-            effects.retain(|e| !matches!(e, Effect::PickFile));
-            if let (Some(path), Some(model)) = (host.pick_file("craftplugin"), self.model.as_mut()) {
-                effects.extend(model.apply(Action::InstallFile(path)));
-            }
-        }
-        let model = self.model.as_ref()?;
         let mut notice = None;
-        for effect in effects {
+        for effect in runner.run(effects) {
             match effect {
-                Effect::Work(job) => spawn(&self.backend, job, self.generation, self.jobs.clone(), ctx.clone()),
                 Effect::OpenSettings { plugin, .. } | Effect::RestartPlugin(plugin) => {
                     let app = model
                         .installed()
                         .iter()
                         .find(|p| p.card.id == plugin)
                         .and_then(|p| p.enabled.first())
-                        .and_then(|e| self.apps.iter().find(|a| a.id == e.app))
+                        .and_then(|e| open.apps.iter().find(|a| a.id == e.app))
                         .map_or_else(|| tl!("the app").to_string(), |a| a.name.clone());
                     notice = Some(fmt(tl!("Open {app} to change this plugin's settings"), &[("app", &app)]));
                 }
-                Effect::PickFile => {}
-                Effect::Notice(text) => notice = Some(text),
+                Effect::Notice(text) => notice = Some(t(&text).to_string()),
+                Effect::Work(_) | Effect::PickFile => {}
             }
         }
         notice
-    }
-}
-
-/// The outcome that ends a job which could not finish, so the model stops waiting for it.
-fn failed(job: Job, reason: String) -> Outcome {
-    Outcome { job, result: JobResult::Done(Err(reason)) }
-}
-
-fn spawn(backend: &SharedBackend, job: Job, generation: u64, done: Sender<(u64, Outcome)>, ctx: egui::Context) {
-    let backend = Arc::clone(backend);
-    let worker_job = job.clone();
-    let worker_done = done.clone();
-    let worker_ctx = ctx.clone();
-    let spawned = std::thread::Builder::new().name("plugins-job".into()).spawn(move || {
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match backend.lock() {
-            Ok(mut backend) => worker_job.clone().execute(backend.as_mut()),
-            Err(poisoned) => worker_job.clone().execute(poisoned.into_inner().as_mut()),
-        }));
-        let outcome = ran.unwrap_or_else(|_| failed(worker_job, tl!("The plugin job stopped unexpectedly").to_string()));
-        let _ = worker_done.send((generation, outcome));
-        worker_ctx.request_repaint();
-    });
-    if let Err(e) = spawned {
-        log::warn!("plugins job thread: {e}");
-        let reason = fmt(tl!("The plugin job could not start: {reason}"), &[("reason", &e.to_string())]);
-        let _ = done.send((generation, failed(job, reason)));
-        ctx.request_repaint();
     }
 }
