@@ -57,10 +57,15 @@ fn release(id: &str, v: &str, at: i64) -> Release {
     }
 }
 
+/// When the fake release of the suite's `i`th app was published: late on 29 August 2026 in UTC.
+fn released_at(i: usize) -> i64 {
+    NOW - 40 * 86_400 - i as i64 * 600
+}
+
 fn events() -> Vec<Event> {
     let mut ev = Vec::new();
     for (i, app) in SUITE.iter().enumerate() {
-        let latest = LatestRelease::Found(release(app.id, "0.5.0", NOW - 40 * 86_400 - i as i64 * 600));
+        let latest = LatestRelease::Found(release(app.id, "0.5.0", released_at(i)));
         ev.push(Event::Latest { app: app.id.into(), latest, from: Origin::ArtCraftApi });
         let installed = matches!(app.id, "photocraft" | "lightcraft").then(|| Installed {
             version: version::parse(if app.id == "photocraft" { "0.4.1" } else { "0.5.0" }),
@@ -128,10 +133,11 @@ fn portuguese_ui_translates_labels_dates_and_messages() {
 fn the_table_shows_the_longest_dates_whole() {
     let mut h = harness(ViewMode::Table);
     h.run_steps(4);
-    let text = "29 de ago. de 2026";
+    let released = jiff::Timestamp::from_second(released_at(0)).unwrap().to_zoned(jiff::tz::TimeZone::system());
+    let text = format!("{} de ago. de 2026", released.day());
     let font = egui::TextStyle::Body.resolve(&h.ctx.global_style());
-    let whole = h.ctx.fonts_mut(|f| f.layout_no_wrap(text.into(), font, egui::Color32::WHITE).size().x);
-    let date = h.get_all_by_label_contains(text).next().expect("a release date in the table");
+    let whole = h.ctx.fonts_mut(|f| f.layout_no_wrap(text.clone(), font, egui::Color32::WHITE).size().x);
+    let date = h.get_all_by_label_contains(&text).next().expect("a release date in the table");
     // A label cut with an ellipsis keeps its full text, so only its width tells.
     assert!(date.rect().width() >= whole - 0.5, "{:?} of {whole}", date.rect());
 }
