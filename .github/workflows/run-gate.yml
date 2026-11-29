@@ -47,11 +47,9 @@ jobs:
           } >> "$GITHUB_OUTPUT"
       - &apt
         name: Install system packages
-        uses: awalsh128/cache-apt-pkgs-action@v1.6.3
-        with:
-          packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
-          version: "1"
-          execute_install_scripts: true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
       - &toolchain
         name: Install Rust
         run: |
