@@ -134,7 +134,7 @@ impl PluginsTab {
         };
         let words = |word: Word| word.english().to_string();
         let mut effects = runner.advance(model);
-        effects.extend(ui::show(model, ui, &theme(&tokens), &words));
+        effects.extend(ui::show(model, ui, &theme(&tokens), &words, &mut |_, _, _| {}));
         if effects.contains(&Effect::PickFile)
             && let Some(path) = host.pick_file("craftplugin")
         {
