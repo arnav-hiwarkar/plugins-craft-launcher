@@ -26,8 +26,8 @@ struct NoStore {
 }
 
 impl Backend for NoStore {
-    fn installed(&mut self) -> Vec<Plugin> {
-        Vec::new()
+    fn installed(&mut self) -> Result<Vec<Plugin>, String> {
+        Err(self.reason.clone())
     }
 
     fn catalogue(&mut self) -> Result<Listing, CatalogueError> {
